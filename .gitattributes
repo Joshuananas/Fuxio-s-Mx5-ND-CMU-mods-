@@ -7,4 +7,6 @@ jci-autoupdate text eol=lf
 *.xml       text eol=lf
 *.js        text eol=lf
 *.css       text eol=lf
+*.txt       text eol=lf
+authorized_keys text eol=lf
 * text=auto
