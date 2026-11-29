@@ -836,3 +836,106 @@ ecran, puis packager (scripts start/stop/restore + NOTES).
   create_session rc=264 (slot occupe), update_info rc=256 (comm IPC
   absent). Le lien client jciAAPA <-> aap_service n'a jamais ete
   cable par JCI -> natif sans issue sans re-ecriture.
+
+## ====================================================================
+## FICHE CONNEXIONS + BUGS - mise a jour 2026-11-29 (session AA OK)
+## ====================================================================
+
+### Machines et acces SSH
+
+| Machine | IP / alias | User | Auth | Notes |
+|---|---|---|---|---|
+| PC (Devin) | Windows, Wi-Fi Enikma ou OPI-CMU | - | - | netsh wlan connect name=X |
+| CMU Mazda | 10.77.0.10 / `cmuw` | cmu | ~/.ssh/id_rsa_cmu | SSH seulement via ProxyJump opiw (pas de route directe) |
+| Orange Pi PC Plus | 10.77.0.1 / `opiw` (AP) ; 192.168.68.124 / `opi` (LAN) | fuxio | ~/.ssh/id_ed25519_opi | SSID AP = OPI-CMU (PSK l6QsAG64Bp3a) |
+| ai-server (i5) | 192.168.68.103 / `ai` | fuxio | meme cle id_ed25519_opi ; mot de passe sudo 5168dsc3 | publickey only (pas de password SSH). Build x86->armv7 3min21s vs ~45min sur OPI |
+| pi-node1 (Pi4) | 192.168.68.114 | fuxio | mdp 5168dsc3 via SSH_ASKPASS | open-webui+searxng ; DNS casse pour cargo |
+| pi-mon1 | 192.168.68.116 | fuxio | idem | refuse parfois le mdp |
+
+Mot de passe commun presque partout : 5168dsc3 (sauf OPI/CMU = cles).
+Astuce mot de passe non-interactif : SSH_ASKPASS=askpass.bat contenant
+"@echo 5168dsc3" + SSH_ASKPASS_REQUIRE=force + DISPLAY=x.
+
+### Pieges rencontres (pour ne plus les reperdre)
+
+1. **PC sur le mauvais Wi-Fi** : si le PC est sur Enikma il ne voit pas
+   10.77.0.x ; s'il est sur OPI-CMU il ne voit pas 192.168.68.x.
+   Basculer avec `netsh wlan disconnect; netsh wlan connect name=X`.
+   OPI est joignable sur les deux reseaux (wlan0=AP 10.77.0.1,
+   wlan1=client Enikma 192.168.68.124 - MEME CANAL requis : rtl8189ftv
+   mono-radio, AP canal 5 => client ne peut que canal 5).
+
+2. **PowerShell bouffe les $ et ; dans les ssh** : toute commande avec
+   pipes/grep/multilignes -> ecrire un script local .py ou .sh puis
+   `scp` + executer. `tr -d "\r"` ne doit JAMAIS etre utilise sur les
+   scripts : il supprime aussi les "r" litteraux (bugs "m: not found").
+
+3. **CMU /tmp vide a chaque reboot** : redeployer aawppd + wppwatch +
+   conf. Idem OPI /tmp (aa-proxy-rs.log etc). Persister dans $HOME.
+
+4. **USB_wifi package sur cle = ecrit en dur dans le repo** :
+   USB_wifi/ssh/authorized_keys est la cle pub fuxio-cmu ; si la cle a
+   change, MAJ le package avant de flasher la cle.
+
+5. **aawppd doit RESTER sur le canal RFCOMM** apres WifiStartResponse
+   (sinon le telephone coupe la session Wi-Fi quand le BT tombe).
+   Version actuelle : "holding channel" + repond ping(8)->9.
+
+6. **aa-proxy-rs accept() stale backlog** : le telephone ouvre 1
+   connexion TCP toutes les ~10s et en ferme ; la socket backlog
+   faisait prendre une connexion deja morte (data vers socket RIP ->
+   RST -> "unexpected transfer stall"). Patch proxy.rs : drain backlog
+   + garder la plus recente (log "dropping stale TCP client").
+
+7. **MITM obligatoire** : telephone parle TLS/AAP encapsule, CMU USB
+   parle AAP clair => proxy doit terminer le TLS des DEUX cotes.
+   mitm=true + tls_backend="openssl" (rustls ne supporte pas
+   TLS_RSA_WITH_AES_128_CBC_SHA qu"exige le CMU legacy).
+
+8. **Certificats /etc/aa-proxy-rs/ (5 fichiers)** :
+   - hu_cert/hu_key : cert WCP Mazda du rootfs stock
+     (/etc/androidauto/wcp/..., extraire bloc PEM pur).
+   - md_cert/md_key : cert "telephone" presente au CMU.
+     **ATTENTION : le cert CarService OU=53 de vehiculum/AACS a EXPIRE
+     le 24/08/2022 -> le CMU renvoie AUTH_COMPLETE status=-24.**
+     Remplacer par vehiculum/src/client/cert/headunit.{crt,key}
+     (O=Android-Auto-Internal OU=01, valide -> 2048) : status=0 OK.
+   - galroot_cert.pem : CA "Google Automotive Link" extrait du bloc
+     commente dans borconi/headunit jni/hu_ssl.h (lignes 29-50).
+   Verifier paire : `openssl x509 -in X -noout -modulus | md5sum` doit
+   egaler `openssl rsa -in key -noout -modulus | md5sum`.
+   Piege PEM : le .pem Mazda contient un dump texte openssl en tete ->
+   extraire seulement le bloc "-----BEGIN CERTIFICATE-----".
+   Piege encodage : transferer les PEM en base64 (PowerShell en
+   UTF-16 les corrompt).
+
+9. **Sequence complete qui marche** : phone BT -> aawppd /dev/pts/0
+   repond WPP (version 1.6, info OPI-CMU, start 10.77.0.1:5288) ->
+   phone rejoint OPI-CMU (10.77.0.104) -> TCP :5288 accepte -> MITM
+   version exchange -> TLS x2 (MD ECDHE-RSA-AES128-GCM-SHA256,
+   HU ECDHE-RSA-AES256-GCM-SHA384) -> AUTH_COMPLETE status=0 ->
+   service discovery -> canaux sensor/video/audio. Prompt "utiliser
+   Android Auto" sur le CMU -> accepter une fois.
+
+10. **Compile** : preferer ai-server (x86_64, 4c, 7G RAM) :
+    target armv7-unknown-linux-gnueabihf, linker arm-linux-gnueabihf-gcc
+    (~/.cargo/config.toml), openssl = features=["vendored"] (pas de
+    libssl armhf sur Ubuntu), PROTOC=/usr/bin/protoc,
+    CARGO_PROFILE_RELEASE_LTO=off CODEGEN_UNITS=8. 3min21s.
+    OPI fallback : voir section build + patch_nobt.
+
+11. **Bridges companion 9997/9998/9999** : connection refused repetes =
+    bruit, ignorer (pas de services companion sur le phone).
+
+12. **Diagnostic type** : `sudo timeout 25 tcpdump -i wlan0 -nn port
+    5288 -w /tmp/aa.pcap` (ecrire via script, sudo+timeout ensemble
+    cassent le PATH); lire avec `tcpdump -r`. pkt_debug=true +
+    hexdump_level="All" dans config.toml pour dumps payload.
+
+### Rollback (retour config d"origine)
+
+- aa-proxy : `sudo pkill aa-proxy-rs` ; virer gadget via configfs.
+- aawppd/watcher : tuer /tmp/wppwatch.sh + /tmp/aawppd sur le CMU.
+- USB_wifi : reflasher cle USB_recovery/ (restaure /tmp/jci et hooks).
+- Cle USB de mod : re-flasher le package original avant toute maj JCI.
+- Rien n"est persistant dans /tmp : reboot CMU+OPI = etat d"origine.
