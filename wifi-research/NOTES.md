@@ -939,3 +939,1149 @@ Astuce mot de passe non-interactif : SSH_ASKPASS=askpass.bat contenant
 - USB_wifi : reflasher cle USB_recovery/ (restaure /tmp/jci et hooks).
 - Cle USB de mod : re-flasher le package original avant toute maj JCI.
 - Rien n"est persistant dans /tmp : reboot CMU+OPI = etat d"origine.
+
+## 2025-11-29 - session IPC Wi-Fi percee (en cours)
+
+### Acquis majeurs
+- Chemin de session COMPLET valide: aap_update_info (arg=slot ptr, pas handle)
+  + aap_start_session via API client (mode `wstart`) => session+8 = 0x301, rc=0.
+- Event Wi-Fi identifie: SysV msg type 0x5a52, queue 327687.
+  Buffer recv jciAAPA thread msgrcv = 0x5cab8 (trouve via `aapinject regs` sur
+  le thread bloque en msgrcv, r1). Contenu dump via readmem:
+    mtype=0x5a52; +0x10: 1; +0x14: session=0x201750; +0x18: 0xa10; +0x1c: 0x303
+- aap_device_connection_status (lib 0x1c01c):
+  r0 = ptr dont *r0 == session client enregistree (= *slot); r1 = status*.
+  Checks: byte[session+0x14]!=0 ET (si code==0x100) byte[session+0xc0]!=0.
+  status[0] doit etre 0x100 ou 0x101. Envoye = notre buffer status entier.
+  ATTENTION: session+0xc0 est remis a 0 par jciAAPA a chaque event ->
+  re-poker juste avant chaque conn (connwatch.sh le fait).
+- conn_status rc=0 envoye plusieurs fois pendant connexions (connwatch.sh)
+  mais le service n adopte toujours pas la socket: les champs manquants du
+  DevConnStatus restent a determiner (event fields recopies sans effet).
+- Client lib: le handler 0x5a52 construit un objet connexion 0x14 bytes
+  {byte,ptr,ptr,ptr,str} et l enqueue sur ctx+0x6c (lock +0x74).
+- Patches runtime aap_service (arm_wifi.sh): nop@0x1b160 (skip state reject),
+  bx-lr@0x1ff00 (neutralise stop_session). Session survit aux events.
+- Logs service = write(1) sur /tmp/redirlogs/stdout (FIFO, bufferise par
+  blocs -> lire via strace -e write -s 4096, ou drainer le FIFO tot).
+- Clock CMU se remet a 1970 a chaque boot; `date -s YYYYMMDDhhmm` (busybox).
+  Le BT du phone resynchronise l horloge a l appairage de toute facon.
+- Pieges: `tr -d "\r"` supprime les 'r' litteraux sur ce busybox
+  (utiliser sed -i "s/.$//"); timeout applet = `timeout -t N`; pgrep absent.
+- Telephone: ne redial pas tout seul en backoff - un kill d aawppd
+  redeclenche le WPP mais le dial n arrive que si le phone refait un cycle
+  BT (toggle BT ou reboot CMU). Le user prefere un reboot du CMU.
+- Wifi client reconnect lent (~2min): investiguer boot.d/stage timing
+  (wifi-client.log) - tache ouverte.
+- Protocole (mrmees/open-android-auto docs/channels/wifi-projection.md):
+  apres adoption socket, HU envoie VersionRequest; TLS in-band dans trames
+  AAP SSL_HANDSHAKE, phone=serveur TLS, HU=client.
+
+## 2025-11-29 - fin de session: handler DevConnStatus (suite)
+
+- Buffer recv jciAAPA (thread msgrcv queue 327687) = 0x5cab8.
+  Event wifi: mtype=0x5a52; payload +0x10:{1, session=0x201750, 0xa10, 0x303}.
+- Client envoi conn_status via comm_create_send_req_and_wait_for_response
+  (import libjcicommon/libcomm, PAS SysV) -> rc=0 = reponse recue du service.
+- Type envoye par le client: champ interne 0x2008 (+0x1000 = 0x3008 reply?).
+- aap_service lit ses requetes sur msqid 360456 (thread); ecrit des
+  notifications vers 229382 (30 msgs non lus = accumules).
+- Client lib handler 0x5a52 (0x16694+): alloue objet conn 0x14 bytes
+  {byte,+4,+8,+0xc, +0x10 str}, le queue sur ctx+0x6c (mutex +0x74).
+  Le callback applique est probablement appele par un worker apres.
+- aap_service string 0x19fd60: "Invalid DevConnStatus structure received.
+  Got=%u, Exp=%u" -> le service valide la structure, trouver le code de
+  validation (xref pas trouve par scan litteral; chercher via le type de
+  message comm ou le handler de 0x2008).
+- Prochaine etape: localiser dans aap_service le handler de la requete comm
+  (reponse a aap_device_connection_status) et identifier le champ attendu
+  (probablement l id de connexion de l event 0x5a52, ex: le 0xa10 ou un
+  pointeur/fd). Essais conn avec extras {1,0x201750,0xa10,0x303}: rc=0
+  mais pas d adoption encore.
+- Outils: aapinject modes regs/peek/poke/wstart/conn(+extras)/start/stop/
+  csess/scan; readmem; connwatch.sh (poke +0x14 & +0xc0 puis conn en boucle
+  quand :5288 ESTABLISHED); wppwatch.sh (aawppd sur tous les pts).
+
+=== 2026-11-29 session 4 : workitem decode + patch adoption ===
+
+DECODAGE COMPLET (capstone, VA = file_off + 0x8000):
+- process_requests (0x19da8): lit type a [req+4], dispatch par jump table.
+- Requete 0x2008 = aap_device_connection_status: handler exige req+0xc==0x8c
+  (payload len). Si mismatch -> log "Invalid DevConnStatus Got=%u Exp=%u"
+  (lit file 0x197d60) via site 0x1a094. Notre client envoie deja len 0x8c.
+- Handler accept (status==0x100, 0x1a7b4->0x1ab74): strcmp(session+0x7c,
+  payload+0x58) via 0x5e130; les deux vides -> match; strb 0,[session+0x14c].
+  status==0x101 -> deconnexion (flag +0x14c requis). Pas d adoption ici:
+  la validation est correcte, notre conn rc=0 arrive bien au handler.
+- aap_device_connection_status client (libaap_interface 0x1c01c): exige
+  sess->+0x14!=0 ET (status==0x100 -> sess->+0xc0!=0). Envoie req type
+  0x2008 len 0x8c synchrone via 0x58d8 (comm req+wait response).
+- SessionReqWorkItem::run (0x1b000): [wi+4]=type event. 0xe->"Device ready",
+  0xf->chemin WiFi (0x1b0dc), AUTRE->filter_events(0x1ae4c) -> marshal brut
+  0x5a52 vers jciAAPA (c est ce qu on capturait: TCP events ne sont PAS 0xf
+  -> jamais adoptes).
+- Chemin 0xf (adoption): log "WiFi device"; strcmp(session+0x7c, event+0x44)
+  -> mismatch: log "Serial ID stored in session=%s, requested=%s", drop;
+  garde etat session+8 (!=0x300,!=0 -> poke nop 0x1b160); requiert
+  session+0x150 (buf marshal 0xa10) et +0x160 (objets conn, liste de nodes
+  {next,?,fd? ,+0x10=session}) non NULL; sem_post(0x6035c sur connobj+0x14)
+  "Semaphore post failed" si ko; puis memset buf, [buf]=0x300 [buf+4]=0x118,
+  clear +0x14c, bl 0x1c80c (create msg), envoi via callback [session+0x10]
+  (0x25d64 puis bx) -> jciAAPA recoit l event conn.
+- session+0x14c = flag "attente reponse devconn" (pas DeviceAlive): mis par
+  workitem? (observÃ© reste a 0) et clear par handler 0x2008.
+
+PATCH APPLIQUE (reversible, runtime only):
+- 0x1b048: beq 0x1b0dc (0xa000023) -> b 0x1b0dc (0xea000023): force TOUT
+  event non-0xe a prendre le chemin adoption WiFi.
+- RESULTAT VERIFIE: workitem consomme l event TCP: session+0x150 recoit
+  {0x300,0x118}, session status -> 0x300, et jciAAPA recoit le msg marshale
+  (buffer msgrcv 0x5ccc8: 0x5a52, sess 0x201750, status 0x300, len 0x118).
+
+ERREURS A NE PAS REPRODUIRE:
+- strace sans -f ne voit pas les threads (workqueue = thread): captures
+  vides trompeuses. Les logs service vont a stdout bufferise par blocs 4KB.
+- Ne pas laisser strace attache (freeze, dernier crash reseau CMU).
+- MS-DOS CRLF dans scripts -> busybox "do not found": toujours ecrire en LF
+  local puis scp. tr -d "\r" sur busybox supprime les 'r' litteraux!
+- sed -i "s/\r$//" ne marche pas non plus sur ce busybox.
+- PowerShell evalue $() dans les doubles quotes: toujours single-quote les
+  commandes SSH distantes.
+- netstat -tn | grep -c "5288.*ESTABLISHED": verifier -c vs lignes.
+- Apres reboot CMU: /tmp wipe + horloge 1970 -> toujours: upload, chmod,
+  date -s YYYYMMDDhhmm, sh arm_wifi.sh, watchers. Client wifi met ~2min a
+  reassocier (a fiabiliser: retry loop dans boot.d = TODO projet).
+- Windows rebascule sur le WiFi maison: netsh wlan set profileparameter
+  Enikma connectionmode=manual + netsh wlan connect OPI-CMU (faire soi-meme,
+  ne pas demander).
+
+ETAT: adoption non encore confirmee (telephone en backoff, plus de SYN a ce
+moment). Prochain test: reboot CMU -> re-armer -> observer fd attache /
+VersionRequest sortant sur la socket.
+
+## Session — WPP protocol fixes + queue-deadlock discovery (Nov 29)
+
+### WPP message table (corrected from mrmees/open-android-auto docs/channels/wifi-projection.md)
+- id=1 WifiStartRequest HU->Phone: ipAddress=field2, port=field3, start_reason=field4 (0/1=USER_REQUEST, 2=AUTO_LAUNCH, 3=AUTOMATIC_RESTART)
+- id=2 WifiInfoRequest Phone->HU (deprecated, empty)
+- id=3 WifiInfoResponse HU->Phone: wifiSsid=2, wifiBssid=3, wifiPassword=4, wifiSecurityMode=5 (WPA2_PERSONAL=8), accessPointType=6 (STATIC=1)
+- id=4 WifiVersionRequest HU->Phone
+- id=5 WifiVersionResponse Phone->HU (contains deviceSerial field4)
+- id=6 WifiConnectStatus Phone->HU (deprecated): connectStatus=field2 (WppStatus), errorMessageHint=field3
+- id=7 WifiStartResponse HU->Phone: ipAddress=2, port=3, messageStatus=4 -- THE HU MUST SEND THIS; it authorizes the phone to open TCP
+- id=8/9 WifiPingRequest/Response
+- WppStatus: SUCCESS=12 (NOT 0!), START_WIFI_NOT_YET_STARTED=6, WIFI_DISABLED=7, ALREADY_STARTED=8
+
+### BUGS FIXED in aawppd.c
+1. All protobuf field numbers were off-by-one (ip=1->2, port=2->3; ssid=1->2, bssid ok=3, key=2->4, security=4->5, apptype=5->6)
+2. WifiStartResponse(7) was never sent -- we waited for it from the phone. This is very likely why the phone completed WPP but NEVER dialed TCP 5288. Now sent immediately after WifiInfoResponse with messageStatus=SUCCESS(12).
+3. The recurring `<< id=6 len=2: 0800` = WifiConnectStatus with field1=0 (phone reporting status, deprecated msg, just log it)
+
+### SysV queue deadlock (aap_service event thread)
+- aap_service's THREAD_900 blocks in do_msgsnd on a broadcast queue (key pattern 0xc80e0a**, msqid ~229382) that NO process reads (30 msgs x 4088B, mtype=1, payload starts 00000000 01000000)
+- When the queue fills, the whole event workitem freezes -> wifi conn events never processed
+- Fix: /tmp/qkeeper.sh keeps a persistent `msgdrain <msqid> f` follower attached; key suffix varies per boot (0xc80e0a80 vs 0xc80e0a81) so match by prefix
+- msgrcv on this kernel rejects msgsz>8192 (EINVAL) - msgdrain buffer is 8192
+- After draining, session progressed 0x301 -> 0x300 and the marshaled 0x300/0x118 conn request reached jciAAPA
+
+### Tooling errors not to repeat
+- pkill -f msgdrain/qkeeper inside an ssh remote command kills the ssh session itself (cmdline match) -> use scripts
+- scp onto a running binary -> "dest open ... Failure" (ETXTBSY); upload as .new + cp over after kill
+- readmem/aapinject ptrace attach intermittently fails ESRCH on aap_service even though /proc/pid exists; /proc/pid/mem still readable directly; strace -p works. Root cause unknown.
+- pgrep -f matches the calling ssh remote command itself -> wrap in scripts, use ps w | grep
+- /tmp/logs get wiped periodically on CMU (log cleaner); expect watchers' logs to vanish
+- netstat missing on CMU busybox: use `grep -i 1498 /proc/net/tcp` for port 5288
+
+### Still open
+- Whether the phone now dials TCP 5288 after receiving proper WifiStartResponse (needs next WPP cycle with new aawppd)
+- Socket adoption: fd accepted on 5288 still showed no read/write last check; once the dial happens verify with strace -f
+- aap_ready_to_switch call may still be needed client-side
+- CMU clock resets to 1970 at boot (no RTC); cosmetic, set via date -s
+
+## Session: corrections WPP definitives (recherche aa-proxy-rs/AARE/elezabi)
+
+### Topologie verifiee (pas de doublon MAC!)
+- Le "CMU avec MAC 12:81:40:3f:a5:80" etait une erreur de quoting SSH: les
+  guillemets internes etaient manges -> commandes executees sur l'OPI.
+  CMU reel: wlan0 7c:fc:3c:ad:1c:b1 @ 10.77.0.10, kernel 3.0.35, associe OK.
+- FIX quoting: encoder la commande distante en base64 (echo B64|base64 -d > /tmp/c.sh;
+  ssh cmu@... 'sh -s' < /tmp/c.sh). A utiliser pour TOUTE commande CMU complexe.
+- 5288 = 0x14A8 (pas 0x14A0) dans /proc/net/tcp.
+
+### Protocole WPP - versions de verite (aa-proxy-rs + openauto + AARE, PAS le doc mrmees)
+- Ordre prouve: HU envoie msg1 WifiStartRequest {ip_address=1, port=2} ->
+  telephone ACK msg7 (envoye PAR LE TELEPHONE, pas par le HU!) ->
+  telephone msg2 WifiInfoRequest -> HU msg3 {ssid=1,key=2,bssid=3,sec_mode=4=8,ap=5=0}
+- ATTENTION: le HU ne doit PAS envoyer WifiStartResponse(7) - c'est le telephone
+  qui l'envoie. Notre "correction" precedente etait fausse (spec mrmees erronee).
+- Champs = 1-indexes (pas 2-6): msg1 ip=1,port=2; msg3 ssid..ap=1..5;
+  security_mode WPA2_PERSONAL=8; AccessPointType STATIC=0.
+- st=-7 = STATUS_INVALID_HOST = endpoint rejete (pas erreur Wi-Fi).
+- Apres msg3: le telephone RESTE SILENCIEUX sur RFCOMM, scanne+joint l'AP en
+  ~7s (CONNECTING_WIFI_WITH_TIMEOUT), puis envoie msg6 SUCCESS et compose TCP.
+- Listener 5288 DOIT etre ouvert avant la fin du join (RST sinon).
+- TLS in-band: telephone = serveur TLS, pas de ClientHello nu.
+- RFCOMM: garder le canal ouvert >=10s, repondre aux pings (id=8->9).
+
+### Etat actuel
+- Cycle 4->5->1->2->3 complet et propre (aawppd6).
+- Listener 10.77.0.10:5288 LISTEN. hostapd OPI = WPA2-PSK/CCMP pur, ch5.
+- BLOQUE: le telephone ne tente JAMAIS l'association (0 event hostapd).
+  Suspects: Location OFF sur le telephone (scan vide), etat AA cache.
+- Test decisif propose: connexion manuelle OPI-CMU pour valider la chaine.
+
+### Avancee majeure - le telephone compose le TCP (2026 session)
+- FIX reseau OPI: la chaine nftables inet filter forward a policy=drop et ne
+  laissait passer que wlan0->wlan1. Les SYN DNATes vers le CMU etaient droppe's.
+  FIX: nft add rule inet filter forward iifname wlan0 oifname wlan0 tcp dport 5288 accept
+  -> handshake TCP complet (SYN/SYN+ACK/ACK), telephone tient ~10s puis FIN.
+- Endpoint .10 annonce directement -> le telephone compose 10.77.0.10:5288 SANS NAT.
+  (le NAT OPI n est plus necessaire; garder la regle forward pour compat .1)
+- aap_service ACCEPT()e les sockets (fds visibles, backlog=0, CLOSE_WAIT apres FIN
+  telephone) mais N ECRIT JAMAIS: pas de version request, pas de ClientHello.
+- Apres TCP accept, le HU DOIT parler en 1er: 'Car requests protocol version v1.1'
+  puis TLS in-band dans trames AAP ENCAPSULATED_SSL (canal 0, msg type 3).
+  Telephone = serveur TLS, HU = client, mutual TLS, cert HU chaine racine Google.
+- Verrou restant: le chemin accept->session TLS dans aap_service ne se declenche
+  pas. Patch 0x1b048 (branche inconditionnel adoption Wi-Fi) actif, 0x1b160 et
+  0x1ff00 actifs, session=0x300, conn_status rc=0 livre a jciAAPA.
+  PROCHAINES PISTES: fd handoff dans le message 0x300/0x118, ou fonction
+  aap_* supplementaire a appeler apres conn_status.
+
+### Ressources cles trouvees
+- github.com/VitaliyKurokhtin/oem-aa-mod : shims LD_PRELOAD pour aap_service et
+  blmjciaapa via <environ_var> dans sm.conf. Connaissent les internes du demon.
+- miatafy.com/aa-wireless : produit faisant EXACTEMENT le projet (v74.00.324A,
+  BT startup path ajoute au recepteur natif). Prouve la faisabilite.
+- AIO issue #36: sur v70 le Wi-Fi AA marchait via headunit-wrapper
+  (killall aap_service + relance mode wifi). v74 a perdu ce chemin de demarrage.
+
+### PERCEE - session handle vs slot address (decisif)
+- aap_update_info / aap_start_session / aap_device_connection_status prennent
+  le HANDLE DE SESSION (*slot, ex 0x4e368), PAS l adresse du slot (0x2b..8ec).
+  Avant: tout retournait -1/erreur -> la config Wi-Fi n etait JAMAIS enregistree.
+  Maintenant: rc=256 (succes) sur les 3 appels.
+- arm_wifi.sh et connwatch.sh corriges pour passer .
+
+### Flux interne prouve par strace (CMU, boot propre)
+- accept() dans aap_service (thread 8436) -> msgsnd(queue 327687, 4092B, NOWAIT)
+  -> jciAAPA THREAD_700 (3827) recoit 1ms apres -> SessionStatusCb log:
+  eCurStatus=AAP_SESSION_STATE_DISCONNECTED, iStatus=280 -> RIEN d autre.
+- jciAAPA ne repond PAS sur la file 360456 (celle que lit aap_service 3636).
+- Le blocage: la session jciAAPA doit etre dans un etat attente-connexion;
+  notre wstart cree la session mais RaceAap reste DISCONNECTED a l arrivee
+  de l event. L event ne declenche pas de transition.
+
+### Sequence D-Bus de reference (USB, bus hmi_socket)
+jciAAPA (:1.158) emet au branchement telephone:
+  AOASessionStatus false -> NotifyStatusMenuInfo false ->
+  DisplaySbnInfo 1 -> NotifyDeviceConnection false ->
+  AOASessionStatus true -> SendSessionInfo Xiaomi 25113PN0EG 2aa034ca ->
+  MDModeDisplayFirstDialog true  (= ecran consentement)
+- SendSessionInfo sort de la session (nom+serial du telephone).
+- BUT WIFI: reproduire ca -> l ecran consentement doit apparaitre apres TLS.
+- Consentement = porte HMI: la session de projection demarre apres accept.
+
+### AP natif stock - jci-wifiap.sh (extrait du firmware)
+- SSID = CMU-<MAC wlan0>, canal 1, hw_mode g, OPEN (aucune cle configuree)
+- IP AP = 192.168.53.1, udhcpd 192.168.53.20-254
+- Note: securite WPP annoncee OPEN(1) serait coherente avec cet AP stock.
+  Notre essai annonce WPA2_PERSONAL(8) + OPI-CMU -> a tester avec le profil
+  stock si le telephone continue de refuser le join.
+- Device DB: /data/devmgr/device0.trfs contient l enregistrement "Xiaomi 17".
+- devmgr_config ne contient PAS de flag wifi; dmserver 0 hits "wifi" ->
+  le flag bWifiSupport (miatafy) vit ailleurs (bca/nms/aapa ou bdd device).
+
+### Listener 5288 absent au boot propre
+- Apres reboot complet: aucun :14A8 dans /proc/net/tcp, meme avec session
+  0x302 armee + patches actifs + update_info rc=256.
+- Le TcpListener (receiver-lib Google, strings dans aap_service:
+  "Initializing wifi projection endpoint with BSSID=...") est cree quand
+  aap_service RECOIT l UpdateInfo - pas quand jciAAPA appelle aap_update_info.
+- A trouver: le message SysV qui transmet UpdateInfo jciAAPA -> aap_service
+  (file 360456?), ou l appel cote serveur qui instancie WifiProjectionEndpoint.
+  Trace update_info/wstart: AUCUN msgsnd vers aap_service -> l info ne part
+  pas par ce chemin. Il faut peut-etre un type de session different ou un
+  flag dans le payload (transport=wifi).
+
+### PERCEE - chemin serveur aap_service (listener 5288 instancie)
+- aap_service contient l API serveur complete (ET_EXEC, adresses absolues):
+  aap_service_create_session=0x2304c, aap_service_start_session=0x22860,
+  aap_service_session_update_info=0x1e7e4, aap_service_stop_session=0x1ff00
+  (= le 0x1ff00 qu on patchait deja en bx lr).
+- session_update_info(handle, UpdateInfo): UpdateInfo.type=1 -> wifi path;
+  exige session+0x38(DeviceInfo.type)!=2 (2=USB rejecte; 1=OK).
+  Copie TransInfo dans session+0x184 puis appelle 0x2faa0(+0x28) ->
+  instancie TcpListener -> bind/listen :5288.
+- create_session(PP out, req, cb, ctx): *out = objet session 0x440,
+  [s+0]=self-ptr, [s+4]=inner, [s+0x10]=cb, [s+0x14]=ctx,
+  [s+0x28]=GalReceiver, [s+0x38]=DeviceInfo.type, [s+0x15c]=canal comm.
+  req+0x180 (0x2b8) copie dans s+0x184. start_session copie
+  StartInfo+0x14 (0x88) dans s+0x38 (DeviceInfo).
+- Recette qui marche: screate -> start sess 2 (rc=274 mais DeviceInfo
+  ecrit) -> poke s+0x38=1 -> supd -> rc=0 -> LISTEN 10.77.0.10:5288.
+- aapinject: nouvelles commandes screate, sscan, supd.
+
+### CRASH - reboot en boucle apres dial du telephone
+- Notre session a cb=stub bx lr et +0x15c=0 (pas de canal comm).
+  Au dial: accept -> aap_tcp_conn_cb -> forward event queue -> crash
+  probable (NULL comm) -> watchdog reboot.
+- FIX a tester: armer une VRAIE session (celles de l IPC jciAAPA,
+  identifiables cb=0x229970 inner!=0 via sscan) au lieu de screate.
+  Verifier aussi +0x15c sur les vraies sessions.
+
+### Boucle de reboots - cause identifiee
+- blmjciaapa.so sur /jci etait patchée EN DUR (md5 != .orig) -> crash au
+  boot/event AA -> reset en boucle. Rootfs ro -> fix: mount --bind .orig
+  par-dessus + restart jciAAPA (retry_count=0: kill ne respawne pas, il
+  faut relancer manuellement avec LD_LIBRARY_PATH + LD_PRELOAD oem-aa-mod).
+- SECOND facteur: session creee par screate (cb=stub, +0x15c=0) -> crash
+  aap_service quand le telephone compose -> reboot. NE PAS utiliser
+  screate pour l armement final.
+- Vraie session serveur (creee par IPC jciAAPA): +0x10=cb code (ex
+  0x2606c/0x229970), +0x15c=canal comm reel, +0x28=GalReceiver.
+  Armer CELLE-LA: poke +0x38=1 puis supd -> rc=0 -> LISTEN 5288, et le
+  dial telephone ne crashe PAS (verifie: conn TIME_WAIT propre, CMU up).
+- update_info rejette si un serveur WiFi deja actif ("An active WiFi
+  session is running, TCP server cannot be updated", sess+0x38==2).
+  Liberer via close(fd) in-process: aapinject <pid> call <close_off> <fd> libc-2.11.1.so
+  (close=0xb1d20 dans libc; fd listener via /proc/net/tcp inode).
+- session client jciAAPA: slot = wseg(libaap_interface rw-p dernier)+0x8ec.
+  Vide tant que jciAAPA na pas cree de session -> forcer via `csess`
+  (aap_create_session, handle ex 0x4e2d8).
+
+=== session 2026-11-30 : serial-check + drain + vraie session armee ===
+
+DECOUVERTES:
+- Doc officiel Gearhead (mrmees/open-android-auto docs/phone-side-debug.md):
+  CONNECTED_WIFI -> Send WifiConnectStatus SUCCESS -> PROJECTION_INITIATED
+  -> CAR.SETUP.WIFI 'Creating socket, attempt 0' -> TCP connect IMMEDIAT.
+  Un cycle = une rafale d'essais courte; si le phone etait DEJA associe,
+  pas de nouvelle transition -> st=0 envoye mais PAS de dial. Il faut un
+  join FRAIS (AP bounce ou toggle Wi-Fi phone) pour obtenir un SYN.
+- File broadcast 0xc80e0a80 (msqid varie par boot) se REMPLIT (30 msgs,
+  122640 o) -> msgsnd workitem BLOQUE -> tout event gele. Verifie live:
+  thread 2902 pendu en msgsnd. FIX: redeployer /tmp/msgdrain + lancer
+  'msgdrain <msqid> f' a CHAQUE boot (/tmp wiped). Clef: chercher la file
+  a ~30 msgs via ipcs -q.
+- aapinject 'supd' exige args complets: supd <sess> <ip> <port> [win ssid
+  bssid pass sec chan] - sinon tombe dans le path lib generique
+  ('libaap_interface not mapped').
+- strcmp(session+0x7c, event+0x44): le SERIAL du telephone stocke dans la
+  session doit matcher celui de l'event, sinon drop silencieux. Phone =
+  '2aa034ca' (vu dans SendSessionInfo USB). Ecrit a 0x2017cc via 3 pokes
+  LE: 0x30316132, 0x61633433, 0.
+- OPI a un proxy RESIDUEL :5288 -> 10.77.0.10:5288 (LISTEN 01004D0A:14A8).
+  Le phone compose l'IP CACHEE '.1' -> relayee au CMU. Explique les dials
+  '.1' observes; l'annonce .10 fonctionne aussi (dials directs vus).
+
+RECETTE ARMEMNT VALIDEE (ce boot):
+1. msgdrain sur la file 0xc80e0a** pleine
+2. sscan -> vraie session 0x201750 (cb=0x2606c, +0x15c=0x2031d0 comm reel)
+3. pokes: +0x38=1 (dev type wifi), +0x7c='2aa034ca\0'
+4. fermer tout listener 5288 stale (call close(fd) via inode /proc/net/tcp)
+5. supd 0x201750 10.77.0.10 5288 -> rc=0 -> LISTEN 0A004D0A:14A8
+6. cycle WPP frais (kill aawppd + relance) -> attendre SYN
+
+BLOQUE ACTUEL: phone sur OPI-CMU mais n'emet pas de SYN apres st=0 car
+deja associe (pas de transition). Prochaine action: join frais puis cycle.
+
+=== session 2026-11-30 (suite) : dial emule + blocage +0x160 ===
+
+ACQUIS:
+- iptables INPUT CMU = policy DROP; port 5288 pas autorise par defaut!
+  OBLIGATOIRE a chaque armement: iptables -I INPUT 1 -p tcp --dport 5288 -j ACCEPT
+  (sans ca: SYN timeout cote client, listener invisible). A ajouter dans arm_wifi.sh.
+- Alfa AWUS036AXM sur OPI: Wi-Fi mt7921u OK (wlx00c0cabb6d60) mais BT hci0
+  ne s'init pas (Opcode 0x0c03 -110, reset timeout meme apres rebind USB).
+  Pas utilisable pour BT pour l'instant. Bluez installe (apt ForceIPv4).
+- TEST SANS TELEPHONE: python socket vers 10.77.0.10:5288 depuis OPI =
+  dial equivalent -> accept() vu dans strace aap_service (fd 105/106).
+  Plus besoin du phone pour tester l'adoption!
+- Serial +0x7c: remis a 0 (les deux vides matchent; le poke 2aa034ca
+  causait potentiellement un mismatch).
+- relay5288.py OPI relance (python, log=rien). /tmp persiste sur OPI.
+- wppw.sh watcher pts->aawppd deploye sur CMU.
+
+BLOCAGE ACTUEL (apres accept):
+- accept() OK, puis RIEN: pas de msgsnd vers jciAAPA, pas de read fd.
+- Workitem 0xf requiert session+0x160 (liste noeuds conn) non-NULL
+  ET +0x150 (buf marshal). +0x150=0x205388 rempli ptr mais contenu 0,
+  +0x160=0 -> drop silencieux avant marshal.
+- A trouver: QUI cree les noeuds conn dans session+0x160 (probablement
+  un appel client type conn_status prealable, ou callback transport
+  non cable). session+0x14c=0 (flag attente devconn).
+- API client libaap_interface: PAS de call 'accept/connect'; le plus
+  proche = aap_device_connection_status (req 0x2008) dont le handler
+  clear +0x14c. Hypothese: le pending conn node est cree par une req
+  client AVANT l'arrivee du SYN (chicken-and-egg resolu par pre-arm).
+- Alfa AWUS036AXM BT: INUTILISABLE sur OPI. Bug upstream connu MT7921AU
+  (hci0 Opcode 0x0c03 -110 au HCI_Reset): race probe wifi/bt, fixe par le
+  patch 'don't reset USB at probe' present seulement dans kernels recents
+  (marche sur 6.16.8 x86 selon morrownr/USB-WiFi#495). Echoue meme avec
+  mt7921u blackliste + rebind + re-enumeration sur 6.18.64-sunxi.
+  Alfa ne fournit AUCUN driver BT Linux (le 'driver Linux' officiel n'est
+  qu'un stub renvoyant a mt7921u in-kernel). Alternative si besoin: autre
+  dongle BT, ou brancher l'Alfa sur machine kernel>6.16 x86.
+
+## 2026-11-29 — Session adoption deadlock (analyse fine)
+
+### Confirmé en live (dial émulé OPI -> 10.77.0.10:5288)
+- \ccept()\ OK dans aap_service (thread listener 8716)
+- Event marshalé -> \msgsnd(327687)\ -> consommé par thread 2961 de aap_service
+- Puis RIEN : pas de msgsnd vers jciAAPA, pas de read/write sur la socket
+- -> l'event est avalé par le consumer interne de aap_service (pas forwardé au cb client)
+
+### jciAAPA
+- Tourne: pid 2827 (\L_jciAAPA\ = sm_svclauncher -l jciAAPA /jci/aapa/blmjciaapa.so)
+- pidof jciAAPA ne matche pas (comm=sm_svclauncher) -> utiliser 'ps w | grep L_jciAAPA'
+- /jci/aapa/ contient blmjciaapa.so + .orig
+
+### aap_device_connection_status (libaap_interface+0x1c01c)
+- arg0 = POINTEUR vers struct dont [arg0] doit == objet global lib (pas un index!)
+- arg1 = status struct, [arg1]=code (0x100=accept, 0x101...)
+- rc 256/257 = codes d'ERREUR (handle invalide), pas succes
+- Le vrai handle = celui rendu par aap_start_session cote client (stocke par jciAAPA, inconnu)
+- TODO: trouver ou jciAAPA stocke le handle de session (global blmjciaapa / heap)
+
+### Chemin workitem 0xf (0x1b0dc)
+- attend noeud pending-conn en session+0x160 (cree ailleurs)
+- req 0x2008 handler (0x1ab74): strcmp(session+0x7c, payload+0x58); clear +0x14c si match
+- +0x14c = flag 'conn request in flight' - set ailleurs (probablement au forward)
+
+### Canal comm session 0x201750
+- +0x15c = 0x2031d0 : obj {vtable 0x203210, sess? 0x1fdb38, fn 0x1f064, fn 0x1ef4c}
+- 0x1fdb38 = ANCIENNE session screate -> ce channel pourrait etre le canal legacy
+
+### Alfa AWUS036AXM
+- BT inutilisable sur OPI (kernel 6.18.64-sunxi > 6.16, fix present mais echec -110)
+- Hypothese: quirk USB host sunxi (pas xHCI). Test possible: Raspberry Pi / ai-server 7.0.0-43
+
+### Prochaine etape
+- Trouver le handle de session client dans jciAAPA (scan heap pour pattern, ou
+  breakpoint sur aap_start_session retour), puis conn <vrai_slot> 0x100 pendant dial
+
+=== session 2026-11-30 (fin) : PERCEES - ARP, +0x160, conn_status, dial tient ===
+
+## Bug ARP critique (cause principale des "pas de dial")
+- Le CMU (wl12xx, kernel 3.0.35) NE REPOND PAS aux ARP broadcast sur OPI-CMU :
+  ses reponses ARP partent jamais (verifie tcpdump cote OPI : requests who-has
+  10.77.0.10 en boucle du phone, zero reponse). Sa table ARP apprend les
+  stations (il RECOIT les broadcasts) mais n emet pas de reply.
+- Consequence : phone/OPI/PC ne resolvent pas 10.77.0.10 -> SYN jamais envoye.
+- FIX OPI : entree ARP statique
+    sudo ip neigh replace 10.77.0.10 lladdr 7c:fc:3c:ad:1c:b1 dev wlan0 nud permanent
+- FIX PHONE : /tmp/arp_spoof.py sur l OPI - AF_PACKET responder qui forge les
+  ARP replies "10.77.0.10 is-at 7c:fc:3c:ad:1c:b1". Des son lancement le phone
+  dial 5288 immediatement. TOUJOURS le lancer pendant les tests OPI-CMU.
+- A terme (AP natif CMU) ce bug disparait : la stack du CMU repond elle-meme.
+
+## Nœud de connexion session+0x160 : RESOLU
+- Cree par aap_service!0x20660(session) - constructeur transport wifi qui
+  alloue le node 0x24B (sem_init @+0x14 via 0x601d4, session @+0x10) et le
+  stocke en session+0x160. Appele depuis 0x21e78 et 0x229f8 (chemin update).
+- En pratique jamais appele par notre armement -> appel direct:
+    aapinject <aap_pid> mkconn <session>
+  (nouvelle op do_mkconn ajoutee dans aapinject.c, appel absolu 0x20660)
+- Apres mkconn: session+0x160 = 0x1ff108 (node cree) -> workitem 0xf passe.
+
+## conn_status : la bonne forme (corrige)
+- FAUX : conn <valeur *slot> 0x100 (rc=256 = handle invalide).
+- JUSTE : conn <slot_addr> 0x100 -> rc=0 (arg0 = pointeur de slot, la lib
+  dereference vers l objet global). connwatch.sh corrige: conn $SLOT 0x100.
+- MAIS le payload doit aussi porter le serial phone : handler 0x2008 fait
+  strcmp(session+0x7c, payload+0x58) -> ajout CONN_SERIAL env dans do_conn2,
+  serial copie a payload+0x58. connwatch exporte CONN_SERIAL=2aa034ca.
+- session+0x7c (serial attendu cote serveur) poke avec "2aa034ca" (serial du
+  Xiaomi envoye dans son WifiVersionResponse id=5).
+
+## Etat des connexions apres tous les fixes
+- Phone dial 10.77.0.104 -> 10.77.0.10:5288 : ESTABLISHED PERSISTANT (60s+)
+  au lieu de CLOSE_WAIT en ~8s. conn_status rc=0 x4 envoyes pendant.
+- aap_service accept()e les sockets (CLOSE_WAIT Recv-Q=1 = donnees recues
+  puis FIN phone, appli ne lit pas).
+- strace aap_service : msgsnd repetes vers queue 327687 (4092B) = les events
+  de connexion SONT marshales vers jciAAPA maintenant.
+- strace jciAAPA (pid 2845) : thread 2959 en msgrcv(327687) permanent.
+
+## Verrou RESTANT : etat RaceAap cote jciAAPA
+- jciAAPA recoit l event conn MAIS RaceAap reste AAP_SESSION_STATE_DISCONNECTED
+  -> pas de transition, pas de reponse, pas de TLS -> le phone finit par FIN.
+- Notes anterieures : "la session jciAAPA doit etre dans un etat
+  attente-connexion; wstart cree la session mais RaceAap reste DISCONNECTED".
+- A trouver : comment RaceAap entre en etat CONNECTING/attente (dans le flux
+  natif USB c est au plug telephone / appui AA). Pistes: RaceAap::Init(0x8c7b4),
+  RaceAap::StartSession (0x8dc00 appelle aap_start_session), ou poke du champ
+  d etat dans l objet RaceAap (scan heap jciAAPA pour eCurStatus).
+
+## Sequence de test qui marche (recette)
+1. arm_wifi.sh (session 0x201750, listener 10.77.0.10:5288, iptables, msgdrain)
+2. aapinject <apid> mkconn 0x201750   -> +0x160
+3. pokes serial: poke 0x2017cc 0x30616132 ; poke 0x2017d0 0x61633433 ("2aa034ca")
+4. connwatch <jpid> <slot> (version CONN_SERIAL)
+5. OPI: ip neigh replace 10.77.0.10 + python3 /tmp/arp_spoof.py &
+6. hostapd_cli deauthenticate <phone> -> phone rejoin -> ARP reply forgee ->
+   SYN -> ESTABLISHED -> conn_status rc=0 -> ...adoption encore a finir
+
+## Divers appris
+- OPI: sudo -n marche pour ip/hostapd_cli/tcpdump (fuxio passwordless sudo partiel)
+- pkill -f <pattern> tue le shell ssh lui-meme si le pattern est dans sa cmdline:
+  utiliser pgrep -f "motif_tronque" + kill, ou grep "[x]" trick
+- wppw.log cycle complet observe: id4 ver-req -> id5 ver-resp(serial+uuid)
+  -> id1 start-req -> id2 info-req -> id3 creds -> id7 phone-ack -> id6 st=0
+- Xiaomi serial WPP: "2aa034ca", uuid "200952e1-3a77-4546-..."
+
+## === SESSION 2024-xx (fin de journee, point de sauvegarde) ===
+
+## Etat au coucher
+- CMU rebooted (propose par user comme trigger AA au lieu du BT toggle).
+- Post-reboot: aap_service=2840, jciAAPA relance via "LD_LIBRARY_PATH=/jci/lib:/jci/sm /jci/sm/smctl -r -n jciAAPA" (PID variable, retry_count=0 -> PAS de restart auto si crash).
+- jciAAPA "pgrep -f jciAAPA" matche le shell distant -> utiliser: for p in $(pidof sm_svclauncher); do grep -a -q blmjciaapa /proc/$p/cmdline && echo $p; done
+- SM_SVC_CMD_STOPPED vu dans /tmp/smevents.txt = jciAAPA arrete (crash precedent), PAS un crash-loop.
+- /tmp WIPED au reboot: tout redeployer depuis l''OPI (copies dans /tmp de l''OPI).
+
+## Armement post-reboot (arm_wifi.sh mis a jour, v2)
+- WSEG=0x2b8c6000, slot=0x2b8c68ec, session client=0x5ac60 (creee AUTO au boot par jciAAPA, pas besoin d''attendre le phone).
+- aap_update_info(handle) rc=256 toujours (signature differente? peut-etre slot aussi).
+- aap_start_session(slot) rc=0 <<< PREMIERE FOIS. Client session DEMARREE.
+- start_session serveur: rc=0 cette fois, etat ->0x301 stable.
+- sscan retourne des FAUX POSITIFS (0x20a43c, 0x2ade3a74, 0x2ae3c518, 0x2aec97xx):
+  on a poke 0x38=1 et serial dans des objets non-session -> risque corruption.
+  Seul 0x201750 est la vraie (meme adresse a chaque boot, cb=0x2xxxxx, +0x15c!=0).
+  TODO: restreindre sscan aux sessions +0x15c!=0 ET cb in [.text] ET +0x38 raisonnable.
+- Serial session+0x7c EFFACE par le traitement de l''event conn (observe 2x):
+  le workitem 0xf tourne et reset le champ -> re-poker juste AVANT le dial,
+  ou trouver qui le remplit nativement.
+- conn_status(slot,0x100,serial=2aa034ca) rc=268 (nouveau code, sens inconnu;
+  avant restart jci: rc=0 avec session non-startee; apres start rc=0 -> rc=268).
+- mkconn rc=725697052 sur faux positif, mais node cree sur la vraie (0x293cd8).
+
+## Dial observe ce soir
+- Phone SYN_RECV une fois (ARP incomplete cote CMU vers 10.77.0.104!).
+- FIX ARP retour: "arp -s 10.77.0.104 32:37:1f:5b:e5:79" sur CMU (PERM).
+  Les DEUX sens ont le bug ARP: phone->CMU via arp_spoof.py sur OPI,
+  CMU->phone via arp -s sur CMU. A FAIRE A CHAQUE BOOT.
+- Puis ESTABLISHED ~9s -> CLOSE_WAIT Recv-Q=1 (phone envoie le 1er byte?,
+  aap_service ne lit pas) -> phone timeout ~7-10s -> backoff.
+
+## Protocole confirme
+- Apres WifiConnectStatus st=0, phone doit dialer sous ~7s
+  (CONNECTING_WIFI_WITH_TIMEOUT). En backoff apres N echecs -> besoin cycle BT.
+- HU doit parler EN PREMIER apres accept ("Car requests protocol version v1.1")
+  -> Recv-Q=1 = phone attendait, aap_service n''a jamais lu/ecrit.
+
+## TODO demain (ordre)
+1. CMU: arp -s 10.77.0.104 32:37:1f:5b:e5:79 (si reboot) + OPI arp_spoof.py actif.
+2. Redeploy /tmp/* si reboot. smctl -r -n jciAAPA si STOPPED.
+3. sh /tmp/arm_wifi.sh -> attendre "aap_start_session rc=0" + "start_session rc=0".
+4. Verifier qu''UNE SEULE session serveur est armee (0x201750); corriger sscan.
+5. Re-poker serial session+0x7c JUSTE avant dial (connwatch pourrait le faire:
+   ajouter poke 0x2017cc/0x2017d0 dans la boucle quand ESTABLISHED vu).
+6. Deauth phone OU BT toggle -> dial -> observer:
+   - strace -f -p 2840 -e trace=accept,read,write,msgsnd pendant dial
+   - si accept+msgsnd OK et jciAAPA (sess started) consomme -> TLS doit partir.
+7. Decoder rc=268 vs rc=0 de conn_status; trouver dans libaap_interface la
+   table des codes retour.
+8. Verifier aap_update_info signature (arg0 slot comme conn/wstart?).
+9. Tuer la connexion stale 10.77.0.1->5288 (process sur OPI, a identifier)
+   qui fait spammer conn_status rc=268.
+
+## Rappel architecture finale (inchangÃ©)
+phone <-> AP NATIF CMU <-> aap_service. OPI = banc d''essai seulement.
+
+## === Avancees (apres-midi) ===
+- session+0x7c = IP du pair ("10.77.0.104" LE: 0x372e3031,0x2e302e37,0x00343031),
+  PAS le serial. Le strcmp du workitem 0xf compare a conninfo+0x44 (peer).
+- connwatch/conn_status CORROMP +0x7c: le reject du strcmp handler 0x2008
+  (bne @0x1ab8c) efface le champ quand serial != session+0x7c.
+- PATCHES decisifs (aap_service):
+  - poke 0x1b150 0xe1a00000  (nop reject strcmp workitem 0xf)
+  - poke 0x1ab8c 0xe1a00000  (nop reject strcmp handler 0x2008)
+  Apres ca: accept(fd) -> msgsnd(327687) -> jciAAPA msgrcv=4092. LIVRE.
+- accept thread = 7493; marshal thread = 3096; jciAAPA reader thread = 3094.
+- aap_service a un thread qui spin recv(fd118)=0 (conn adoptee morte, EOF loop)
+  = preuve qu''une conn A ETE adoptee avant; ne tue pas le workitem.
+- BLOCAGE ACTUEL: jciAAPA consomme le 0x118 mais ne renvoie pas la reponse
+  (conn_status accept) -> fd jamais attache au channel -> pas de version
+  request TLS -> phone timeout ~7s -> CLOSE_WAIT Recv-Q=1.
+- conn_status via lib (connwatch) retourne desordre rc=268 / garbage 730646764.
+- Hypotheses suivantes: (a) RaceAap pas en CONNECTING malgre wstart rc=0;
+  (b) la reponse passe en shm mais le 0x2008 ne valide pas;
+  (c) jciAAPA attend un event supplementaire (device-ready 0xe?).
+- TODO: lire /tmp/Log.txt_00.log pour "ReceiveSessionStatus" (fichier gros,
+  grep cible), verifier etat RaceAap dans le heap jciAAPA, tracer le handler
+  de l''event 0x118 dans blmjciaapa.so (offset a trouver via msgrcv caller).
+- Phone dial = ~1 par cycle BT; deauth AP ne retrigger plus (backoff Android).
+  Trigger fiable = toggle BT telephone.
+
+== Session 2025-xx (suite): chaine complete jusqu''a jciAAPA, socket tenue ==
+
+NOUVELLES DECOUVERTES:
+- msgdrain sur queue broadcast 0xc80e* CASSAIT l''import contacts (PBAP):
+  il volait les messages IPC des autres services. RETIRE de arm_wifi.sh.
+- aawppd meurt a chaque coupure BT ("channel closed") -> boucle de relance
+  sur le CMU (equiv. wppwatch) indispensable: while true; aawppd...; sleep 1.
+- WPP sert bien: echange complet id 4/5 -> 1/2 -> 3/7 -> 6 st=0 observe.
+- aap_service accepte + msgsnd vers queue jciAAPA (327687) = OK
+  (verrou workitem 0xf leve par NOP du strcmp @0x1b150).
+- ReceiveSessionStatus (blmjciaapa+0x7bd54): pour status=0x300/code=0x118,
+  teste AapConnectionManager+0xdc; accepte (call 0x777d8) si in {1,2,3}.
+  AapConnectionManager = AapProc+0x98; AapProc statique @vaddr 0xf9350;
+  runtime = base rw-p blmjciaapa + 0x44c4. L''etat revient a 0 (reset state
+  machine) -> poke instable. SOLUTION: nop le bne @ blmjciaapa+0x7bfd0
+  (instr 0x1a000000) qui skippe le bl ->0x777d8. Patch stable.
+- aap_service attend les reponses client sur SA queue msgrcv(360456).
+- Queue jciAAPA varie par boot (327687, puis 622603...).
+
+RESULTAT ACTUEL (patch 0x7bfd0 applique):
+- Phone dial -> accept() -> msgsnd -> jciAAPA msgrcv(4092)
+- 2 conns ESTABLISHED >12s (avant: timeout 7s -> CLOSE_WAIT) = socket tenue
+- MAIS tcpdump 5288 = silence: pas de VERSION_REQUEST ecrit, pas de TLS.
+  Le chemin 0x777d8 (accept) tourne mais le "start io" n''ecrit rien.
+- conn_status (client libaap) retourne garbage (730609900) — l''appel
+  IPC/shm ne transmet plus. connwatch tue.
+
+PATCHES aap_service (pokes runtime, offsets fichier):
+  0x1b048 -> 0xea000023 ; 0x1b150 -> nop ; 0x1b160 -> nop ;
+  0x1ff00  -> bx lr  ; 0x1ab8c -> nop
+PATCH jciAAPA (adresse ABSOLUE = base r-xp blmjciaapa + 0x7bfd0):
+  nop le bne du test etat connmgr+0xdc
+
+PROCHAINE PISTE:
+- Desassembler 0x777d8 (chemin accept dans ReceiveSessionStatus): que
+  fait-il du fd/conn? Cherche le write VERSION_REQUEST ou le signal
+  vers aap_service qui arme le reader thread.
+- Verifier si le "conn_status" doit partir via shm libaap_interface
+  (pas msgsnd) et quel handler le consomme cote aap_service (0x2008?).
+- Verifier conn client slot vs handle: conn_status garbage = args faux?
+
+
+================================================================
+SESSION 2025 — CHAINE NATIVE COMPLETE DECODEE
+================================================================
+
+OBJECTIF (rappel): telephone -> CMU direct, pas d'intermediaire
+final. OPI = instrument de diag temporaire uniquement.
+
+----------------------------------------------------------------
+1. CHAINE NATIVE aap_service (desassemble, fw 74.00.324)
+----------------------------------------------------------------
+
+TcpListener::run            @0x318c0  (boucle accept)
+  wait_for_data(listenfd) -> ales_osal_socket_accept @0x5d8c4
+  -> update_fd(this, fd)    @0x31828  (fd -> +0x98, ou +0x9c si flag+0xa0)
+  -> (*(listener+0xc0))(listener+0xc4)   // callback "new conn"
+
+TcpListener C1 @0x3121c: (TransInfo*, cb, ctx) -> +0xc0=cb +0xc4=ctx
+  cb live = recv_tcp_conn @0x2f5c8  (vu en runtime sur listener port 5288)
+  recv_tcp_conn(ctx=transport): (*(transport+0x1c))(transport+0x20)
+    transport+0x1c live = aap_tcp_conn_cb @0x1ef4c
+    transport+0x20 = session (0x201750)
+
+aap_tcp_conn_cb @0x1ef4c:
+  construit AAP_EventWrapper: [+8]=0x303, [+0xa18]=1, [+0xa20]=evt ptr
+  -> create_and_add_event_queue @0x1ed40 (session, session[0], &evt)
+     exige session+0x20 (WorkQueue) != NULL sinon DROP silencieux
+     -> SessionReqWorkItem -> WorkQueue::queueWork
+     -> workitem handler ~0x2008: valide session (gardes),
+        msgsnd {0x300,0x118} vers jciAAPA, puis au retour
+        conn_status: aap_service_start_session + Thread::start(session+0x160)
+     -> reader thread: get_socket_fd() lit +0x98 -> VERSION_REQUEST
+
+Session saine (post-arm): +0x00=self, +0x20=WorkQueue, +0x158=state obj,
+  +0x160=conn node (Thread object, vtables 0x1f4168/0x1f41ac, +0x10=session)
+
+----------------------------------------------------------------
+2. LE DEADLOCK PRECISEMENT LOCALISE
+----------------------------------------------------------------
+
+- accept + event -> msgsnd vers jci OK (msgrcv 327687 = 4092B vu)
+- conn TCP reste ESTABLISHED (telephone attend VERSION_REQUEST,
+  ne ferme plus a 7s quand la session est arme correctement)
+- MAIS conn_status -> rc=268 = "pas de requete pending" :
+  jciAAPA n'enregistre jamais la demande -> aap attend reponse,
+  telephone attend VERSION_REQUEST, les deux timeout / "ne repond pas"
+- connmgr+0xdc reste a 0 : le chemin "connected" (0x7bf50:
+  AAPA_SendSessionInfo, +0xdc=2, SelectConnectMode,
+  StartSendVehicleData) n'est jamais atteint.
+
+Hypothese courante: dans le flow jci, l'event 0x300/0x118 n'arme
+que le watchdog; la creation de la "requete pending" se fait dans
+le flow d'introduction BT/WPP natif (que Mazda n'a pas shippe).
+Sans cette etape, l'event est orphelin -> rc=268.
+
+----------------------------------------------------------------
+3. PATCHES RUNTIME ACTUELS (diag, a remplacer par legit paths)
+----------------------------------------------------------------
+
+aap_service (offsets fichier, appliques par arm_wifi.sh):
+  0x1b048 -> 0xea000023 ; 0x1b150 -> nop ; 0x1b160 -> nop
+  0x1ff00 -> bx lr ; 0x1ab8c -> nop
+jciAAPA/blmjciaapa:
+  NOP du bne state-check connmgr+0xdc dans ReceiveSessionStatus.
+  ATTENTION offset variable selon variante chargee:
+    originale: +0x7bffc (bne 0x1a000053)  [+0x7bfd0 est un ldr]
+    libpatch : +0x7bfd0
+  arm_wifi.sh scanne 0x7bfd0..0x7c000 pour trouver le bne.
+
+----------------------------------------------------------------
+4. RECHERCHE EXTERNE (sources)
+----------------------------------------------------------------
+
+- open-android-auto (mrmees) docs/channels/wifi-projection.md:
+  pipeline BT SDP UUID 4de17a00-52cb-11e6-bdf4-0800200c9a66 ->
+  RFCOMM WPP (11 msg types) -> credentials -> phone join HU AP ->
+  TCP 5288 -> TLS 1.2 (phone=server, HU=client, MUTUEL) -> AA normal.
+  WPP msg1 WifiStartRequest(HU->phone ip/port), 4/5 version,
+  6 WifiConnectStatus. Le WPP = l'introduction du device.
+- AARE docs/certificates.md: TLS mutuel, cert phone = CarService/
+  Google Automotive Link root (leaf expire 2026-12-31). HU cert
+  doit chainer au meme root. AUTH_COMPLETE msg4 status 0=ok.
+- Miatafy AA Wireless (closed beta, meme fw 74.00.324A): leur statut
+  "phone joins car Wi-Fi and opens first full wireless session" =
+  UP NEXT -> ils n'ont pas encore fini non plus. Nous = plus loin:
+  session AA lancee (notif "ne repond pas"), sockets tenues.
+- oem-aa-mod (VitaliyKurokhtin): LD_PRELOAD shims via sm.conf
+  <environ_var> par service -> propre, reversible, par-PID.
+
+----------------------------------------------------------------
+5. OUTILS CREES (tous cross-compiles OPI: arm-linux-gnueabihf-gcc -static)
+----------------------------------------------------------------
+
+/tmp/aapinject : ptrace inject poke/peek/scan/conn/call.
+/tmp/aawppd    : repond WPP sur pts BCA (usage: <pts> ssid key bssid ip port [-f]).
+/tmp/connwatch.sh : poll netstat -> conn_status sur ESTABLISHED.
+/tmp/arm_wifi.sh  : arme tout (client sess, server sess, NOPs, ARP,
+                    listener check). PLUS DE msgdrain (cassait import contacts).
+/tmp/qpeek     : msgrcv MSG_COPY (copie sans consommer). Usage qpeek qid [sz] [pos].
+/tmp/qspy      : mini-strace ptrace, dump buffers msgsnd/msgrcv (r7=nr,
+                 entry/exit tracking). Usage qspy pid [qid].
+
+Pieges connus:
+  - strace -f + aapinject = ptrace conflict (attach refused). Kill strace d'abord.
+  - msg queues: 327687=input jci, 557070=?, 229382=broadcast 0xc80e
+    (status periodiques non-AA; anciennement manges par msgdrain).
+  - /dev/pts/0 = canal RFCOMM AA; disparait quand BT coupe -> aawppd
+    doit attendre sa reapparition (boucle, diag only).
+  - Busybox strace ne dump pas les buffers msgrcv.
+  - Backoff Android: apres echecs, pas de redial sans cycle BT
+    (ou reboot CMU + deauth = cycle frais complet).
+
+----------------------------------------------------------------
+6. PROCHAINES ETAPES
+----------------------------------------------------------------
+
+1. Trouver dans blmjciaapa ou le flow BT/WPP natif enregistrerait
+   le device/pending-request -> le reproduire au lieu de NOPs.
+2. Alternative: msgsnd forge de l'event "connected" vers jci une
+   fois le format message capture (qspy en place).
+3. Objectif final: supprimer TOUS les NOPs -> invoquer les vraies
+   fonctions (device registration + conn_status natif).
+
+## 2025-12 session (round 2) â€” architecture des guards decodee
+
+### Qui arme quoi (libaap_interface.so, offsets verifies par objdump)
+
+- `session+0x14` (readiness): arme par `aap_create_session` â€” la session
+  creee via `csess` a +0x14=1 nativement. PAS besoin de poke.
+- `session+0xc0` (channel-ready): arme UNIQUEMENT par
+  `provide_callback_to_application` (+0x15d2c) â€” le dispatch d'event
+  de la lib. c-a-d: quand l'event TCP-conn {0x303} d'aap_service est
+  route vers la bonne session/pending, la lib arme +0xc0 elle-meme.
+  `aap_device_connection_status` (0x1c01c) EXIGE +0xc0!=0 sinon rc=268.
+  `aap_start_session` (0x18794) EXIGE AUSSI +0xc0==1 (0x1891c).
+- `conn_status` pose req+0xc=0x8c et req+0x10=status elle-meme dans la
+  lib (0x1c1ec-0x1c200) â€” pas besoin de les remplir dans le payload.
+
+### Le vrai probleme (impasse actuelle)
+
+- Les conns injectees/wstart se BLOQUENT dans
+  `comm_create_send_req_and_wait_for_response`: aucune reponse ne revient
+  JAMAIS d'aap_service (ni pour 0x2008 ni pour 0x2001).
+- Hypothese forte: notre session client (creee via csess, 0x4e2f8) n'est
+  pas enregistree dans la table de routage comm de jciAAPA â€” le request
+  part dans le vide. La registration se fait dans le flow natif de
+  creation de session DANS jci (pas juste aap_create_session isole).
+- L'event {0x303} d'accept arrive bien a jci (pending visible) mais est
+  route vers un autre objet pending -> +0xc0 jamais arme sur notre session.
+
+### Decouvertes serveur
+
+- aap_service cree lui-meme des sessions serveur type=1 (wifi) a chaque
+  accept TCP sur 5288 (sscan: 0x2b66f570, 0x2b686aa4) â€” screate inutile.
+- aap_service stdout/stderr -> fifos /tmp/redirlogs/* draines par
+  process-log -> /var/log/running_log/log. Aucun tag 'aap' visible:
+  ales_print_log va ailleurs (Log Worker interne).
+
+### Piege operationnel resolu
+
+- arm_wifi.log a rempli /tmp (93MB, boucle peek) -> No space left.
+  Purger les logs en debut de session.
+
+### Prochaine voie (a discuter)
+
+Au lieu d'injecter des appels dans jciAAPA (fragile, orphelin), etudier
+le flow natif complet: comment jciAAPA cree lui-meme la session client
+quand un device AA se presente (BT SDP announce?). Le event-handler 0x118
+dans blmjciaapa et son appel a provide_callback_to_application est le
+chainon manquant â€” si on declenche ce handler avec le bon event, la
+lib arme tout seule (+0xc0) et le conn_status natif suit.
+
+### Regles du protocole AA wireless (doc open-android-auto + captures reelles)
+
+Source: github.com/mrmees/open-android-auto docs/channels/wifi-projection.md
+et docs/phone-side-debug.md (timeline logcat Gearhead reelle).
+
+Pipeline complet impose par Google:
+  BT pair -> SDP (UUID 4de17a00-52cb-11e6-bdf4-0800200c9a66, port 2240)
+  -> RFCOMM -> WPP -> phone joint l'AP -> phone DIAL TCP -> TLS
+  (phone=serveur TLS, HU=client TLS) -> framing AA standard (= USB).
+
+Ordre WPP reel sur le canal RFCOMM [u16be len][u16be msgid][proto]:
+  HU  >> 4  WifiVersionRequest  {major=1,minor=6, chans MHz repetes f3, ap f4}
+  ph  << 5  WifiVersionResponse {serial AA phone, ex "2aa034ca"}
+  HU  >> 1  WifiStartRequest    {ip_address=1, port=2}  <- endpoint TCP
+  ph  << 7  WifiStartResponse   {status=3: 0=SUCCESS}   OU << 2 WifiInfoRequest
+  HU  >> 11 WifiSetupInfo       {major,minor,setup_token=3,
+                                 wpp_endpoint=4{ip=1,port=2},
+                                 ap_info=5{ssid=1,key=2,bssid=3,sec=4,type=5,chans=6}}
+      (ou >> 3 WifiInfoResponse legacy {ssid=1,key=2,bssid=3,sec=4,type=5})
+  ph  << 6  WifiConnectStatus   {status=1: 0=SUCCESS, -7=INVALID_HOST}
+  id 8/9 = ping/pong keepalive (~1s pendant le join, 7000ms timeout cote phone)
+
+Apres WifiConnectStatus SUCCESS le telephone DOIT:
+  GH.WIRELESS.SETUP -> PROJECTION_INITIATED
+  CAR.SETUP.WIFI "Creating socket, attempt 0" -> SYN vers ip:port annonce
+  puis attendre le TLS ClientHello DU HU (le HU est client TLS).
+
+Contraintes verifiees:
+- Le telephone dial l'IP annoncee dans WifiStartRequest, quelque soit
+  l'hote (teste: 10.77.0.1 OPI-proxy, puis 10.77.0.10 CMU natif).
+- Le phone rejette un WifiVersionRequest sans canal 5GHz
+  (STATUS_NO_SUPPORTED_WIFI_CHANNELS -8): envoyer la liste complete.
+- setup_token stable par HU ("CMU1"): le phone cache les credentials
+  sous ce token (WIRELESS_WIFI_CREDENTIALS_CACHE).
+- WifiConnectStatus != 0 -> le HU renvoie StartRequest+SetupInfo.
+- Si le phone garde une socket zombie ou un backoff, il reste associe
+  mais n'emet RIEN (pas meme ARP who-has): le seul symptome fiable
+  d'un vrai dial est un SYN (ou ARP) vers l'endpoint annonce.
+- IMPORTANT: toujours verifier que le binaire /tmp/aawppd deploye
+  correspond a la source (un vieux binaire a fait perdre des heures:
+  log "WifiStartResponse received - DONE" absent du code actuel).
+
+## Session AP-mode natif (CMU = AP direct) â€” avancee majeure
+
+### Architecture validee de bout en bout
+- CMU wlan0 en AP natif (hostapd, SSID CMU-<mac>, 192.168.53.1, udhcpd .20-.254)
+  = le design natif du firmware (jci-wifiap.sh, WifiProjectionService).
+- Telephone: associe direct a l'AP du CMU, DHCP .20, DIAL 192.168.53.1:5288
+  -> ESTABLISHED observe 2x. AUCUN intermediaire dans le chemin de donnees.
+- OPI: spectateur via Ethernet (192.168.68.125) + wlan1 client du CMU AP.
+  Connaitre le BSSID: lock wpa_cli bssid <netid> 7c:fc:3c:ad:1c:b1 sinon il
+  s'accroche a Enikma (meme canal 2432/2442).
+
+### Pieges resolus ce run
+- iptables INPUT policy DROP: regle `iptables -I INPUT -i wlan0 -p tcp
+  --dport 5288 -j ACCEPT` OBLIGATOIRE en AP mode (sinon SYN jetes, 0 RST).
+- Ordre AP: hostapd -B AVANT ifconfig 192.168.53.1 (sinon IP perdue).
+- Revert post-test = `reboot` (le retour manuel client foire: IP non restauree).
+- Logs en /data/ (tmpfs /tmp efface au reboot).
+- Driver WL1271: AUCUNE combinaison d'interfaces valides (iw list) ->
+  jamais STA+AP simultane, dans aucun sens.
+- sscan rend des faux positifs massifs (sessions 0x2af2a7xx, 0x2b57xxxx):
+  filtrer +0x15c!=0 ET cb in [.text]; vraie session = 0x201750 (stable
+  entre boots). Les supd sur faux positifs rendent des rc garbage.
+
+### Blocage residuel (precis)
+- Telephone dial -> ESTABLISHED -> envoie 1 byte (Recv-Q=1) -> timeout
+  ~7-10s -> CLOSE_WAIT. aap_service n'ecrit jamais VERSION_REQUEST.
+- jciAAPA affiche "Android Auto ne repond pas" = son watchdog a tire ->
+  l'event TCP arrive bien a jci mais ORPHELIN: pas de pending-request
+  enregistree pour le device (conn_status rc=268).
+- Chainon manquant = l'enregistrement du device dans jciAAPA, fait
+  nativement par le flow BT/WPP (AapConnectionManager::StoreDeviceInfo /
+  handler pairing / WifiCredentialsRequest). aawppd fait le WPP sans
+  notifier jci -> a reproduire: invoquer l'enregistrement AVANT le dial.
+- Piste: D-Bus signal SendSessionInfo{deviceName, serialId} + e_devmgr
+  path; sniff dbus-monitor possible pour voir les notifs jci (DNR dialog).
+
+### Workflow reproductible AP-test
+1. CMU boot client (SSH via OPI-CMU). Deploy /tmp/* depuis OPI /tmp.
+2. setsid /tmp/ap_test.sh (AP 300s -> reboot auto). Surveiller via OPI
+   Ethernet: wpa_cli wlan1 select_network CMU + ip addr add .50/24.
+3. Telephone joint seul via WPP (aawppd annonce CMU-ssid/bssid/53.1:5288).
+4. Apres reboot: /data/ap_test.log + /data/arm_wifi.log persistent.
+
+## PIEGE CRITIQUE - toolchain + race de deploiement (a ne JAMAIS refaire)
+
+### Binaires "not found" alors qu'ils existent
+- arm-linux-gnueabihf-gcc produit des binaires qui demandent
+  /lib/ld-linux-armhf.so.3 -> ABSENT sur le CMU (il a seulement
+  /lib/ld-linux.so.3). exec() renvoie ENOENT = "not found" meme si le
+  fichier est present -> heures perdues a croire a un probleme de copie.
+- REGLE: toujours compiler avec `-static` (pas de toolchain gnueabi
+  dispo sur l'OPI, seul gnueabihf). Verifier: `readelf -l bin | grep
+  interp` doit rendre 0 ligne. Un `file`/exec direct du binaire sur le
+  CMU juste apres scp est la verification minimale AVANT de lancer quoi
+  que ce soit.
+- Concerne aapinject ET aawppd: les builds dynamiques gnueabihf
+  silencieusement inutilisables ont fait croire que "aawppd tourne"
+  alors que rien ne tournait -> phone muet diagnostique a tort.
+
+### Race scp/ap_test.sh
+- ap_test.sh lance arm_wifi + wppwatch en tache de fond PENDANT que le
+  scp des binaires finissait -> arm_wifi a logue "aapinject not found"
+  x5, wppwatch a spamme "aawppd not found" et spawnait rien.
+- REGLE: deployer TOUS les fichiers d'abord, verifier leur presence et
+  leur exec sur le CMU, PUIS lancer ap_test.sh. Jamais de lancement dans
+  la meme commande que le scp.
+- Encore mieux: pousser les outils dans /data/ (persiste au reboot) au
+  lieu de /tmp -> pas de re-deploiement du tout.
+
+### regdev/connmgr decode (session AP)
+- AapConnectionManager = objet STATIQUE a blmjciaapa_base+0xf934c
+  (getter 0x62670 retourne l'adresse statique, pas un heap ptr).
+- connmgr+0xdc etait DEJA a 1 nativement sur jciAAPA frais (le pending
+  se pose sans nous) -> le check {1,2,3} @0x7bfd4 n'est PAS le blocage.
+- Meme avec +0xdc=1: phone dial -> ESTABLISHED -> 1 byte -> CLOSE_WAIT.
+  aap_service ne lit/ecrit toujours pas -> l'event 0x118 n'est pas
+  adopte/repondu en aval de +0xdc. Prochain: qspy sur msgrcv de jciAAPA
+  pour voir si le msg arrive + handler 0x118 dans blmjciaapa.
+- jciAAPA avait crashÃ© durant un run (aucun proc ne mappait blmjciaapa):
+  relance = `LD_LIBRARY_PATH=/jci/lib:/usr/lib /jci/sm/smctl -r -n jciAAPA`
+  (smctl a besoin du LD_LIBRARY_PATH). Apres restart: tout re-armer.
+- Nouveau binaire statique OK: aawppd/aapinject compiles -static (le
+  dynamique gnueabihf demande /lib/ld-linux-armhf.so.3 absent du CMU).
+- SSH direct dispo sur l'AP du CMU: iptables -I INPUT -i wlan0 -p tcp
+  --dport 22 -j ACCEPT -> `ssh cmu@192.168.53.1` via OPI wlan1 associe.
+  Plus besoin de la fenetre aveugle/tempo pour les tests.
+
+### Enregistrement device jciAAPA decode (la piece manquante)
+- Le pending (+0xdc) se pose via StoreDeviceInfo @blmjciaapa+0x738fc:
+  (connmgr, devtype, devinfo*, name*, vendor, product, serial*).
+  devtype compare a deux constantes -> +0x4c=1 ou 2. name -> +0x54,
+  serial -> +0x98, vendor/product -> +0xd4/+0xd6, +0x50[0]=1 present.
+- Le worker @0x7b2a0 appelle StoreDeviceInfo quand il recoit un message
+  de type 0xB01F (meme constante que le devtype attendu!). Layout event:
+  [0]=type, [4]=devinfo?, [0x14]=vendor, [0x18]=product, [0x1c]=name,
+  [0x328]=serial.
+- DevMgrDeviceNotifyCb @0x72604 = STUB (log only). DevMgrEnabledCapCb
+  @0x72334 poste un workitem (alloue 0x850) -> chemin natif DevMgr.
+- jciBCA/svcjcibca.so: WCP = wireless CARPLAY (iAP) pas AA. Pas de flow
+  AA-wireless natif -> il FAUT forger la notif jciAAPA nous-memes:
+  msgsnd d'un event 0xB01F dans la queue jci (327687) pendant le WPP,
+  avant le dial -> routing legitime vers la pending session.
+- connmgr = blmjciaapa_base+0xf934c (statique). Phone serial AA=2aa034ca.
+
+## PROTOCOLE DE CONNEXION (a relire avant chaque session)
+
+### Chaine d'acces
+PC (Windows) --SSH--> OPI --SSH/wifi--> CMU
+
+### OPI (OrangePi PC Plus) â€” hostname: orangepipcplus
+- Ethernet end0 : IP DHCP sur Enikma (vu: .124 puis .125 â€” PEUT CHANGER!)
+- wlan1 : Wi-Fi client (Enikma ou AP du CMU selon les tests) â€” 2e IP possible
+- wlan0 : AP fixe 10.77.0.1 (SSID OPI-CMU) pour le CMU
+- ssh alias `opi` -> ~/.ssh/config Host opi, key ~/.ssh/id_ed25519_opi, user fuxio
+- SI IP CHANGE: scanner `for ip in 124..133; do echo >/dev/tcp/192.168.68.$ip/22; done`
+  puis MAJ ~/.ssh/config HostName.
+- NE JAMAIS killer les process reseau/sshd sur l'OPI, ni toucher end0.
+
+### CMU
+- wlan0 client de OPI-CMU -> IP fixe 10.77.0.10 (script /data/opencmu/boot.d/76-wifi-client.sh)
+- sshd ecoute sur :22, publickey SEUL, OpenSSH 5.9 (legacy!)
+- Depuis l'OPI : `ssh -i ~/.ssh/id_cmu root@10.77.0.10`
+  (secours: `-i ~/.ssh/id_rsa_cmu -o PubkeyAcceptedKeyTypes=+ssh-rsa -o HostkeyAlgorithms=+ssh-rsa`)
+- authorized_keys REEL = /data/opencmu/ssh/authorized_keys (PAS /root/.ssh!)
+- sshd_config custom = bloc "opencmu:enable-ssh" prepend dans /etc/ssh/sshd_config
+- En mode AP (ap_test.sh): le CMU est 192.168.53.1, ssh direct possible depuis l'OPI
+  si iptables ouvre tcp/22.
+
+### PERTE DE SSH CMU â€” procedure de retablissement
+1. Verifier ping: `ping 10.77.0.10` depuis l'OPI
+2. Si ping OK + "Permission denied (publickey)" = authorized_keys perdu
+   -> cle USB WIFI: ajouter la pubkey OPI dans ssh/authorized_keys de la cle,
+   inserer, choisir "Installer" -> reboot -> sshd relu.
+3. Si ping KO = wifi client pas monte -> cle USB -> menu; verifier /data/opencmu.
+4. Dernier recours: USB_recovery/run.sh (script auto, pas de menu).
+
+### ERREURS DOCUMENTEES (ne pas reproduire)
+- Binaires ARM dynamiques -> "not found" sur CMU (pas de ld-linux-armhf.so.3).
+  TOUJOURS compiler `arm-linux-gnueabihf-gcc -static`.
+- `screate` = session fake cb=0 -> crash au dial. Interdit pour l'armement final.
+- hostapd AVANT `ip addr add`, sinon l'IP saute.
+- iptables: ouvrir tcp/5288 (et icmp/tcp22 pour le ssh-AP).
+- /tmp = volatile (reboot). Logs persistants -> /data/.
+- jciAAPA lance avec LD_PRELOAD=libpatch-blmjciaapa.so -> verifier la base reelle
+  mappee avant tout poke/call d'offset.
+- Ne pas killer sshd/process reseau sur l'OPI.
+- Telephone: MAC randomisee -> pas d'ARP statique; nouveau setup_token pour forcer un WPP frais.
+
+### !! CORRECTION MAJEURE SSH !!
+- Le login CMU est **cmu@10.77.0.10** PAS root@ ! (uid0 s'appelle cmu).
+- authorized_keys n'a JAMAIS ete perdu â€” on utilisait le mauvais user.
+- cmd qui marche: `ssh -o PubkeyAcceptedAlgorithms=+ssh-rsa -o HostkeyAlgorithms=+ssh-rsa -i ~/.ssh/id_rsa_cmu cmu@10.77.0.10`
+- Port 22 ET 36000 ouverts. cmu@22 OK avec id_rsa_cmu.
+
+### Run dec 2026 â€” preuves strace definitives
+- strace aap_service: accept(107, {192.168.53.20:xxxxx}) = 118 puis
+  msgsnd(327687, ..., IPC_NOWAIT) â€” l'event TCP est poste dans queue 327687.
+- MAIS jciAAPA ne fait AUCUN msgrcv (qspy sur toutes queues = vide).
+  -> jci ne lit pas 327687 par msgrcv ; l'event est consomme par un autre
+     canal (socket? thread interne? autre process qui relaie vers jci).
+- aap_service msgrcv(360456) bloquant = SA propre queue de commandes.
+- Queue 229382 = broadcasts systeme (mtype=1 len=4088 vides).
+- msgforge a envoye 0xB01F dans 327687 (bonne queue pour les events TCP,
+  mais a verifier que les events device-registration y vont aussi).
+- Phone: WifiConnectStatus st=0 (SUCCESS) une fois hostapd vivant;
+  st=-11/245 quand AP absent. Puis dial 192.168.53.20 -> 192.168.53.1:5288,
+  accepte, 1 byte, ferme vite (retries en boucle).
+- hostapd FONCTIONNE (lance manuellement, OPI s'associe COMPLETED) â€” le
+  lancer via script plantait a cause d'exec>>$LOG casse (dash: "redir error").
+- exec >>$LOG = CASSÃ‰ dans le dash du CMU. Utiliser exec >$LOG.
+- LOGS: /data_persist/ pour la persistance (surtout pas /tmp ni /data,
+  /data/ap_test.log refuse append aleatoirement).
+- jciAAPA crash -> reboot (strace -p sur jci le tue vraisemblablement).
+
+### QUESTION OUVERTE
+Qui consomme les events de queue 327687? Candidats: un autre service jci,
+un thread de sm_svclauncher, ou un relais libaap_interface. Prochaine etape:
+strace -f -e msgrcv sur TOUS les process jci (sm_svclauncher,jciBCA,etc)
+pendant un dial, ou chercher msgrcv(327687) via ltrace/qspy system-wide.
+
+### Horloge CMU = 1970 au boot (cause erreur 13)
+- Le CMU n'a PAS de RTC batterie / pas de NTP -> boote a epoch (1970).
+- Symptome phone: "communication error 13" = TLS cert "not yet valid".
+- Fix: `date -s "YYYY-MM-DD HH:MM:SS"` des que le CMU est up.
+  L'ecran Mazda affiche l'heure (GPS/navigation?) mais le systeme Linux
+  ne se synchronise PAS dessus automatiquement.
+- A FAIRE: hook dans 76-wifi-client.sh ou boot.d pour pousser l'heure
+  (ex: date -s depuis l'OPI via ssh, ou ntpdate si dispo).
+
+### Connexions qui marchent (resume final)
+- CMU client mode: `ssh -o PubkeyAcceptedAlgorithms=+ssh-rsa -i ~/.ssh/id_rsa_cmu cmu@10.77.0.10` (user CMU, PAS root)
+- CMU AP mode: join OPI wlan1 au SSID CMU-7cfc3cad1cb1 (psk l6QsAG64Bp3a,
+  bssid 7c:fc:3c:ad:1c:b1), `ssh ... cmu@192.168.53.1`
+- ap_test.sh: stoppe watchdog 76-wifi-client AVANT hostapd; exec >$LOG;
+  pas de reboot auto.
+- WPP: wppwatch -> aawppd args = CMU-ssid bssid 53.1:5288 -f 2442.
+  Changer setup_token (CMUAPn) pour forcer un WPP frais.
+- msgforge <qid> 0xb01f 0 0 "Name" "serial" -> queue 327687 = queue des
+  events TCP d'aap_service (verifie par strace accept+msgsnd).
+
+### ATTENTION strace
+- strace -f COMPLET (tous syscalls) sur aap_service ou jciAAPA = watchdog reboot.
+- OK: strace -e trace=accept,msgsnd,msgrcv (filtre IPC) â€” safe.
+- jciAAPA thread lit msgrcv(327687) â€” CONFIRME (thread 2932, msg 4092B).
+- jciAAPA thread 2977 lit aussi msgrcv(491532).
+- aap_service accept(107) -> fd, msgsnd(327687). Ensuite PAS de read/write
+  sur le fd (grep rien vu) -> le fd est pris en charge ailleurs ou event
+  poste mais session pas armee -> socket meurt.
+- APRES accept+msgsnd: aucune activite visible sur le fd accepte.
+
+===== PAUSE 2026-11-30 ~18h20 â€” REPRISE A FROID =====
+
+## ETAT AU DEPART (la voiture va s'eteindre -> reboot CMU certain)
+- CMU en mode AP (wlan0 = AP CMU-7cfc3cad1cb1, 192.168.53.1).
+  Pas de route depuis le PC -> passage par l'OPI:
+    ssh opi 'ssh -i ~/.ssh/id_rsa_cmu cmu@192.168.53.1 "..."'
+    deploy: scp fichier opi:/tmp/ puis depuis opi scp -> cmu@192.168.53.1:/tmp/
+- OPI deja associe a l'AP du CMU (wlan0, iw dev wlan0 link).
+- Telephone Xiaomi 17 associe a l'AP (station 12:81:40:3f:a7:80).
+- /tmp du CMU encore peuple: aawppd, aapinject, msgforge(devcap), qpeek,
+  arm_wifi_ap.sh (ancienne version), ap_test.sh, hostapd.conf, wppwatch.sh.
+
+## CE QUI EST PROUVE (ne pas re-deriver)
+1. Chemin externe complet OK: AP CMU -> phone associe -> WifiConnectStatus
+   st=0 -> phone dial 192.168.53.1:5288 -> aap_service accept ->
+   msgsnd dans la queue jci (mtype/key 0x2c0e0aXX, msqid variable par boot;
+   trouver via `ipcs -q | awk '$1 ~ /^0x2c0e0a/'`).
+2. ENREGISTREMENT NATIF RESOLU: rejouer le vrai message DevMgr capture
+   (USB AA) dans la queue devmgr_iface de jci =>
+     connmgr+0x4c = 1 (type AA)   connmgr+0xdc = 1 (session armee)
+   => StoreDeviceInfo + StartSession ont tourne par le chemin legitime.
+   - Message: mtype=0xF003, len=2172; +0x00 eventid 0x4d2; +0x08=1; +0x0c=0xb;
+     sDevMgrDeviceInfo @+0x18: devtype 0xB01F @+0x18, handle @+0x1c (0x89e10
+     dans la capture), flags 1,1,1, VID 0x18d1 @+0x2c, PID 0x2d00 @+0x30,
+     "Xiaomi 17" @+0x34, "/dev/bus/usb/001/007" @+0x278, "2aa034ca" @+0x340.
+   - Commande: /tmp/msgforge <DQID> devcap 0x89e10
+   - DQID = queue lue par le thread devmgr_iface de jciAAPA. Le trouver:
+       DTID=$(for t in /proc/$JPID/task/*; do grep -qa devmgr_iface $t/comm && basename $t; done)
+       DQID=$(timeout 3 strace -e msgrcv -p $DTID 2>&1 | grep -o 'msgrcv([0-9]*' | grep -o '[0-9]*' | head -1)
+     fallback: ipcs -q | awk '$1 ~ /^0x0a0e/ {print $2}'
+   - STOPPER le thread devmgr_iface (kill -STOP $DTID) permet de capter les
+     vrais messages avec qpeek sans qu'ils soient consommes.
+3. connmgr vrai: AapProc = *(base_rw + 0xf9350... verifier) â€” methode fiable:
+   connmgr addr = base_rw_de_blmjciaapa + 0xf93e8 ; lire +0x4c (1=AA) et
+   +0xdc ({1,2,3} requis par le handler event TCP 0x118).
+   base_rw = segment rw-p de blmjciaapa.so dans /proc/$JPID/maps.
+4. Meme avec +0xdc=1, la socket phone -> CLOSE_WAIT sans reponse TLS.
+   Il manque le matching device handle <-> socket accepte / event 0x118.
+   Le handle forge (0x89e10) venait d'une capture USB; pour le wifi il faut
+   probablement un handle de session cree par aap_service lui-meme.
+
+## BLOCAGE RESTANT
+- Event TCP (0x118) consomme par jci (msgrcv thread) mais aucune reponse
+  AAP/TLS ne part. Hypotheses: (a) handle session wifi != handle device
+  forge; (b) event 0x118 matche sur un champ du devinfo (handle? uid?);
+  (c) l'armement aapinject (wstart/poke) est requis ET interactif.
+
+## PIEGE A EVITER (crashes deja provoques)
+- aapinject wstart/regcap = hijack de thread ptrace -> a DEJA tue jciAAPA
+  plusieurs fois. Ne PAS relancer a la legere. L'ancienne passe
+  arm_wifi_ap (17:20) etait bloquee dans wstart au moment de la pause.
+- strace -f large sur aap_service/jci -> watchdog reboot.
+- PBAP/import contacts KO = effet de bord des restarts jci; pas un bug AA.
+
+## PROCEDURE DE REPRISE APRES REBOOT (dans l'ordre)
+1. Attendre le CMU en client: ssh cmu@10.77.0.10 (via id_rsa_cmu).
+2. Redeployer si /tmp vide: depuis OPI scp aawppd aapinject msgforge qpeek
+   arm_wifi_ap.sh ap_test.sh hostapd.conf wppwatch.sh -> cmu:/tmp/
+   (binaires ARM statiques aussi sur OPI /tmp).
+3. date -s "2026-11-30 HH:MM:SS" (heure reelle) AVANT tout test TLS.
+4. sh /tmp/ap_test.sh (stoppe watchdog, hostapd, udhcpd, wppwatch->aawppd).
+   PAS de reboot auto dans la version actuelle.
+5. Rejoindre OPI a l'AP CMU (wlan0) pour garder la main via 192.168.53.1.
+6. Telephone: BT+Wi-Fi on -> cycle WPP -> verif st=0 dans /tmp/ap_test.log.
+7. Enregistrement natif: trouver JPID, DTID, DQID (cf. ci-dessus) puis
+   /tmp/msgforge $DQID devcap 0x89e10 ; verifier connmgr+0x4c=1,+0xdc=1.
+8. Observer dial 5288: grep 14A8 /proc/net/tcp. Chercher qui matche le
+   handle entre le device enregistre et l'event de connexion.
+
+## TODO OUVERT
+- Trouver le format/lien de l'event 0x118 (connexion TCP) dans jciAAPA:
+  quel champ du sDevMgrDeviceInfo il compare au socket accepte.
+- Investiguer devtype 0x5019 (mode +0x4c=2) = peut-etre le type wifi natif.
+- Clock: hook durable (boot.d/76-wifi-client) pour eviter 1970.
+- PBAP: retester apres sequence propre.
+- Final: patch reversible via USB workflow, pas d'intermediaire.
+
+## NOTE AUDIO / LATENCE (rootfs 74.00.324A, decouvertes 2026-12-01)
+
+Extraction rootfs complete: MX5/up-extract/rootfs.tar (605 MB) + audio-extract/.
+
+### Chemin audio AA confirme (asound.conf.LHD)
+- androidautoMainAudio -> AndroidAutoVol (softvol) -> telephony_asymed
+  -> dmix_48000 -> hw:0,0 -> ampli.
+- AA audio est PCM 48 kHz DANS le canal de projection, PAS en BT A2DP.
+
+### Buffer stock
+- dmix_48000: buffer_size 6144 = ~128 ms a 48 kHz, period 1536 = 32 ms.
+- Dimensionne pour les appels BT HF (commentaire JCI: "120 mS max
+  tolerable group delay for BT far-side call audio"; "CarPlay <10 msec").
+- oem-aa-mod aa_audio_low_latency=true: seuil de depart AA -> 1 periode
+  (~32 ms). Deja actif dans libpatch.conf.
+
+### Delais de bascule source (audioMgr bytecode, strings)
+- wired_carplay sleep = 381 ms
+- wireless_carplay sleep = 200 ms   <- le sans-fil bascule PLUS VITE
+- else sleep = 381 ms
+
+### Outil debug integre
+- pcm.fileout dans asound.conf: enregistre le flux mixe dans
+  /tmp/debug.wav -> mesure de latence reelle sur le CMU possible.
+
+### Latence video
+- ~500 ms observees par l'utilisateur pendant AA (dongle) ne peuvent pas
+  venir du buffer CMU (128 ms max). Probable: encodage H264 tel + hop
+  dongle + decodage CMU. Test a faire: USB direct vs dongle, meme video.
